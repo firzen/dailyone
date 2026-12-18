@@ -2,16 +2,12 @@ package com.firzen.dailyone
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
 import java.util.Locale
@@ -45,7 +41,7 @@ internal class OpenMapSearch(endpoint: String = DEFAULT_ENDPOINT,
             .header("Accept", "application/json").header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6").build()
         return gate.request {
             try {
-                response(request).use { response ->
+                client.placeResponse(request).use { response ->
                     if (!response.isSuccessful) throw IOException(when (response.code) {
                         429 -> "地点搜索过于频繁，请稍后再试"
                         403 -> "搜索服务器拒绝访问，可在设置中更换地点搜索服务器"
@@ -54,32 +50,13 @@ internal class OpenMapSearch(endpoint: String = DEFAULT_ENDPOINT,
                         else -> "开放地图服务暂时无法响应（${response.code}），请稍后重试"
                     })
                     withContext(Dispatchers.IO) {
-                        val body = response.body ?: throw IOException("搜索服务器返回了空内容")
-                        require(body.contentLength() <= 1024 * 1024) { "地点搜索结果过大" }
-                        val output = java.io.ByteArrayOutputStream()
-                        body.byteStream().use { input ->
-                            val buffer = ByteArray(8192)
-                            while (true) {
-                                val count = input.read(buffer); if (count < 0) break
-                                require(output.size() + count <= 1024 * 1024) { "地点搜索结果过大" }
-                                output.write(buffer, 0, count)
-                            }
-                        }
-                        parseResults(output.toString("UTF-8"))
+                        val text = response.boundedBytes(1L * 1024 * 1024, "搜索服务器返回了空内容") { IllegalArgumentException("地点搜索结果过大") }.toString(Charsets.UTF_8)
+                        parseResults(text)
                     }
                 }
             } catch (e: java.net.UnknownHostException) { throw IOException("无法连接地点搜索服务器，请检查网络或更换服务器地址", e) }
             catch (e: java.net.SocketTimeoutException) { throw IOException("地点搜索连接超时，请稍后重试或更换服务器地址", e) }
         }
-    }
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private suspend fun response(request: Request): Response = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) { if (continuation.isActive) continuation.resumeWith(Result.failure(e)) }
-            override fun onResponse(call: Call, response: Response) { continuation.resume(response) { response.close() } }
-        })
     }
     companion object {
         const val DEFAULT_ENDPOINT = "https://photon.komoot.io/"

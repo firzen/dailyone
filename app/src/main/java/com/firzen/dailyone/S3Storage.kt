@@ -227,10 +227,11 @@ class S3Storage(input: S3Config, suppliedClient: S3Client? = null) : CloudStorag
     override fun listEntries() = list("entries")
     override fun listNotebooks() = list("notebooks")
     override fun listPhotos() = list("photos").keys
-    override fun listScanHashes(): Set<String> = request {
-        listObjects("scan-history/").keys.mapNotNull { path ->
-            path.removePrefix("scan-history/").takeIf { it.endsWith(".json") }
-                ?.removeSuffix(".json")?.takeIf(::validScanHash)
+    override fun listScanHashes() = scanIds("scan-history/")
+    override fun listScanBatches() = scanIds("scan-history-batches/")
+    private fun scanIds(prefix: String) = request {
+        listObjects(prefix).keys.mapNotNull { path ->
+            path.removePrefix(prefix).takeIf { it.endsWith(".json") }?.removeSuffix(".json")?.takeIf(::validScanHash)
         }.toSet()
     }
     override fun getScanHash(hash: String) = request {
@@ -240,20 +241,8 @@ class S3Storage(input: S3Config, suppliedClient: S3Client? = null) : CloudStorag
     override fun putScanHash(hash: String) = request {
         val bytes = scanHistoryJson(hash).toByteArray(Charsets.UTF_8)
         val path = "scan-history/$hash.json"
-        try {
-            stage("上传", path)
-            client.putObject {
-                bucket = config.bucket; key = key(path); body = ByteStream.fromBytes(bytes)
-                ifNoneMatch = "*"; contentType = "application/json; charset=utf-8"
-            }
-        } catch (e: S3Exception) { if (e.sdkErrorMetadata.errorCode != "PreconditionFailed") throw e }
+        uploadScanDocument(path, bytes)
         validateScanHistory(readDocument(path, 4096).first.toString(Charsets.UTF_8), hash)
-    }
-    override fun listScanBatches(): Set<String> = request {
-        listObjects("scan-history-batches/").keys.mapNotNull { path ->
-            path.removePrefix("scan-history-batches/").takeIf { it.endsWith(".json") }
-                ?.removeSuffix(".json")?.takeIf(::validScanHash)
-        }.toSet()
     }
     override fun getScanBatch(id: String): String = request {
         require(validScanHash(id))
@@ -263,15 +252,18 @@ class S3Storage(input: S3Config, suppliedClient: S3Client? = null) : CloudStorag
     override fun putScanBatch(id: String, document: String) = request {
         parseScanBatch(id, document)
         val path = "scan-history-batches/$id.json"
+        uploadScanDocument(path, document.toByteArray(Charsets.UTF_8))
+        parseScanBatch(id, readDocument(path, SCAN_BATCH_LIMIT).first.toString(Charsets.UTF_8))
+        Unit
+    }
+    private suspend fun uploadScanDocument(path: String, bytes: ByteArray) {
         try {
             stage("上传", path)
             client.putObject {
-                bucket = config.bucket; key = key(path); body = ByteStream.fromBytes(document.toByteArray(Charsets.UTF_8))
+                bucket = config.bucket; key = key(path); body = ByteStream.fromBytes(bytes)
                 ifNoneMatch = "*"; contentType = "application/json; charset=utf-8"
             }
         } catch (e: S3Exception) { if (e.sdkErrorMetadata.errorCode != "PreconditionFailed") throw e }
-        parseScanBatch(id, readDocument(path, SCAN_BATCH_LIMIT).first.toString(Charsets.UTF_8))
-        Unit
     }
     override fun getEntry(id: String): Entry = request {
         require(validId(id))

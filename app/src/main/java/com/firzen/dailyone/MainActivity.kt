@@ -86,21 +86,30 @@ private val Blue = Color(0xFF168CCC)
         onSurface = Color(0xFF24282C), onSurfaceVariant = Color(0xFF858B92), outlineVariant = Color(0xFFEDF0F2))
     MaterialTheme(colorScheme = colors, content = content)
 }
+private val dateFormatters = java.util.concurrent.ConcurrentHashMap<String, DateTimeFormatter>()
 private fun date(time: Long, pattern: String): String = Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault())
-    .format(DateTimeFormatter.ofPattern(pattern, Locale.SIMPLIFIED_CHINESE))
+    .format(dateFormatters.computeIfAbsent(pattern) { DateTimeFormatter.ofPattern(it, Locale.SIMPLIFIED_CHINESE) })
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun DailyOneApp(vm: JournalViewModel = viewModel()) {
+    AppUpdateCheck()
     val all by vm.entries.collectAsStateWithLifecycle()
     val books by vm.notebooks.collectAsStateWithLifecycle()
-    val entries = all.filter { !it.deleted && (vm.selectedNotebook == null || it.notebookId == vm.selectedNotebook) }
+    val notebook = vm.selectedNotebook
+    val entries = remember(all, notebook) {
+        all.filter { !it.deleted && (notebook == null || it.notebookId == notebook) }
+    }
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { it?.let(vm::previewDayOne) }
     val listState = rememberLazyListState()
     val listScope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     var journalView by rememberSaveable { mutableStateOf(JournalView.LIST) }
     var settingsOpen by remember { mutableStateOf(false) }
-    val draft = vm.draft?.let { current -> current.copy(photoLocations = all.firstOrNull { it.id == current.id }?.photoLocations.orEmpty() + current.photoLocations) }
+    val draft = vm.draft?.let { current ->
+        val savedLocations = remember(all, current.id) { all.firstOrNull { it.id == current.id }?.photoLocations.orEmpty() }
+        val locations = remember(savedLocations, current.photoLocations) { savedLocations + current.photoLocations }
+        current.copy(photoLocations = locations)
+    }
     val context = LocalContext.current
     val browseState = remember(vm.selectedNotebook) { JournalBrowseState() }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -248,6 +257,7 @@ private fun date(time: Long, pattern: String): String = Instant.ofEpochMilli(tim
     val dark = isSystemInDarkTheme()
     val chrome = if (dark) Color(0xFF252B30) else Color(0xFF333C41)
     val context = LocalContext.current
+    val candidateCount = remember(entries) { entries.count { it.candidate } }
     val groups = remember(entries) { entries.groupBy { if (it.scanDay == "unknown") "unknown" else date(it.createdAt, "yyyy-MM") } }
     val scrollLabels = remember(groups) { buildList {
         add("顶部")
@@ -288,7 +298,7 @@ private fun date(time: Long, pattern: String): String = Instant.ofEpochMilli(tim
                         Row(Modifier.fillMaxWidth().padding(horizontal = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(if (scan.running) { if (scan.stopping) "停止中" else scan.stage.ifBlank { "扫描中 ${scan.processed}/${scan.total} · 人物 ${scan.matched}" } } else "人物照片生成日记", fontSize = 13.sp)
-                                Text("共 ${entries.size} 篇 · 待确认 ${entries.count { it.candidate }} 篇 · 仅扫描已授权照片", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("共 ${entries.size} 篇 · 待确认 $candidateCount 篇 · 仅扫描已授权照片", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             TextButton(onClick = if (scan.running) stopScan else startScan, enabled = !loading && !busy && !scan.stopping) { Text(if (scan.running) "停止扫描" else "扫描照片") }
                         }
@@ -466,21 +476,23 @@ private fun date(time: Long, pattern: String): String = Instant.ofEpochMilli(tim
             if (entry.videos.isEmpty()) PhotoGallery(entry.photos, media, editing,
                 remove = { name -> if (removePhoto != null) removePhoto(name) else change(entry.copy(photos = entry.photos - name)) },
                 move = { from, to -> val reordered = entry.photos.toMutableList(); val photo = reordered.removeAt(from); reordered.add(to, photo); change(entry.copy(photos = reordered, mediaOrder = reordered)) }, scrollState = detailScroll, dragViewport = detailViewport)
-            if (entry.videos.isNotEmpty()) entry.attachments.forEachIndexed { index, name ->
-                if (name in entry.videos) VideoThumbnail(File(media, name), Modifier.fillMaxWidth().height(220.dp)) { playing = name }
-                else PhotoGallery(listOf(name), media, false, remove = {}, move = { _, _ -> })
-                if (editing) Row {
-                    TextButton(onClick = { change(entry.copy(photos = entry.photos - name, videos = entry.videos - name, mediaOrder = entry.attachments - name)) }) { Text("移除") }
-                    if (index > 0) TextButton(onClick = {
-                        val order = entry.attachments.toMutableList(); order.removeAt(index); order.add(index - 1, name)
-                        change(entry.copy(mediaOrder = order, photos = order.filter { it in entry.photos }, videos = order.filter { it in entry.videos }))
-                    }) { Text("上移") }
-                    if (index < entry.attachments.lastIndex) TextButton(onClick = {
-                        val order = entry.attachments.toMutableList(); order.removeAt(index); order.add(index + 1, name)
-                        change(entry.copy(mediaOrder = order, photos = order.filter { it in entry.photos }, videos = order.filter { it in entry.videos }))
-                    }) { Text("下移") }
+            else {
+                val attachments = entry.attachments
+                attachments.forEachIndexed { index, name ->
+                    if (name in entry.videos) VideoThumbnail(File(media, name), Modifier.fillMaxWidth().height(220.dp)) { playing = name }
+                    else PhotoGallery(listOf(name), media, false, remove = {}, move = { _, _ -> })
+                    if (editing) Row {
+                        fun moveTo(target: Int) {
+                            val order = attachments.toMutableList()
+                            order.add(target, order.removeAt(index))
+                            change(entry.copy(mediaOrder = order, photos = order.filter { it in entry.photos }, videos = order.filter { it in entry.videos }))
+                        }
+                        TextButton(onClick = { change(entry.copy(photos = entry.photos - name, videos = entry.videos - name, mediaOrder = attachments - name)) }) { Text("移除") }
+                        if (index > 0) TextButton(onClick = { moveTo(index - 1) }) { Text("上移") }
+                        if (index < attachments.lastIndex) TextButton(onClick = { moveTo(index + 1) }) { Text("下移") }
+                    }
+                    Spacer(Modifier.height(12.dp))
                 }
-                Spacer(Modifier.height(12.dp))
             }
             Spacer(Modifier.height(24.dp))
         }
@@ -533,6 +545,7 @@ private fun date(time: Long, pattern: String): String = Instant.ofEpochMilli(tim
     var s3 by remember(config) { mutableStateOf(config.s3) }
     Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("设置", fontSize = 22.sp, fontWeight = FontWeight.Medium)
+        AppUpdateCheck(manual = true)
         OutlinedButton(onClick = importDayOne, enabled = canImport, modifier = Modifier.fillMaxWidth()) { Text("导入 Day One 文件夹") }
         OutlinedButton(onClick = startScan, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("扫描相册 · 生成人物日记") }
         var photoTimeMenu by remember { mutableStateOf(false) }

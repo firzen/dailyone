@@ -184,7 +184,7 @@ WebDAV 和 S3 的配置分别保留，同时只启用一种；切换会重新核
 
 ## 本地开发
 
-最低支持 **Android 8.0（API 26）**。开发环境使用 **JDK 17**、Android SDK Platform 35；Android Studio 可直接打开仓库。通过 `ANDROID_HOME` 或 `local.properties` 中的 `sdk.dir` 配置 SDK。
+从 v0.9.5 起，APK 仅支持 **ARM64（arm64-v8a）**，最低系统版本为 **Android 8.0（API 26）**。开发环境使用 **JDK 17**、Android SDK Platform 35；Android Studio 可直接打开仓库。通过 `ANDROID_HOME` 或 `local.properties` 中的 `sdk.dir` 配置 SDK。
 
 ```sh
 # 日常打包
@@ -213,3 +213,7 @@ scripts/sign-debug.sh input.apk output.apk
 图标延续蓝底白色日记本的设计，调整轮廓圆角、书脊和留白比例。矢量源文件为 [`design/icon.svg`](design/icon.svg)，Android 使用自适应图标，并提供 Android 13 及以上主题图标。
 
 [`design/prototype.html`](design/prototype.html) 与 [`design/index.html`](design/index.html) 为浏览器设计原型，其数据独立于 Android 应用。
+
+### 应用更新
+
+启动应用时检查 GitHub Releases 最新正式版本；设置中也可手动检查。发现新版会显示版本号和发布说明，选择「更新」打开发布页下载 APK，选择「稍后再说」关闭提示。自动检查失败时静默处理。发布标签使用 `v0.9.5` 等递增数字版本，并附上 APK；草稿、预发布和未附 APK 的版本不会提示。发布 APK 必须保持相同包名和稳定签名，以便覆盖更新。

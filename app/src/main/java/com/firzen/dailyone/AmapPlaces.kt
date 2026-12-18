@@ -1,7 +1,6 @@
 package com.firzen.dailyone
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -107,35 +106,17 @@ internal class AmapPlaces(private val key: String, private val client: OkHttpCli
         parameters.forEach { (name, value) -> builder.addQueryParameter(name, value) }
         val req = Request.Builder().url(builder.build()).header("Accept", "application/json").build()
         try {
-            return response(req).use { response ->
+            return client.placeResponse(req, "连接高德失败，请检查网络后重试").use { response ->
                 if (!response.isSuccessful) throw IOException("高德服务请求失败（HTTP ${response.code}），请稍后重试")
                 withContext(Dispatchers.IO) {
-                    val body = response.body ?: throw IOException("高德返回空内容")
-                    require(body.contentLength() <= 2 * 1024 * 1024) { "高德返回数据过大" }
-                    val output = java.io.ByteArrayOutputStream()
-                    body.byteStream().use { input ->
-                        val buffer = ByteArray(8192)
-                        while (true) { val n = input.read(buffer); if (n < 0) break
-                            require(output.size() + n <= 2 * 1024 * 1024) { "高德返回数据过大" }; output.write(buffer, 0, n) }
-                    }
-                    val json = try { JSONObject(output.toString("UTF-8")) } catch (_: Exception) { throw IOException("高德返回了无效数据") }
+                    val text = response.boundedBytes(2L * 1024 * 1024, "高德返回空内容") { IllegalArgumentException("高德返回数据过大") }.toString(Charsets.UTF_8)
+                    val json = try { JSONObject(text) } catch (_: Exception) { throw IOException("高德返回了无效数据") }
                     if (json.optString("status") != "1") throw IOException(errorMessage(json.optString("infocode")))
                     json
                 }
             }
         } catch (_: java.net.UnknownHostException) { throw IOException("无法连接高德，请检查网络后重试") }
         catch (_: java.net.SocketTimeoutException) { throw IOException("高德请求超时，请稍后重试") }
-    }
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private suspend fun response(request: Request): Response = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (continuation.isActive) continuation.resumeWith(Result.failure(IOException("连接高德失败，请检查网络后重试")))
-            }
-            override fun onResponse(call: Call, response: Response) { continuation.resume(response) { response.close() } }
-        })
     }
     companion object {
         private val sharedGate = PlaceSearchGate(350)

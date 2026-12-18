@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import androidx.core.database.sqlite.transaction
 import androidx.exifinterface.media.ExifInterface
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,9 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
         entries.value = records
     }
     val lock = Mutex()
+    private suspend fun <T> lockedIo(block: () -> T): T = lock.withLock {
+        withContext(Dispatchers.IO) { block() }
+    }
     val syncLock = Mutex()
     val editingId = java.util.concurrent.atomic.AtomicReference<String?>(null)
     override fun onCreate(db: SQLiteDatabase) {
@@ -63,16 +67,16 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
         }, SQLiteDatabase.CONFLICT_REPLACE) != -1L) { "日记本保存失败" }
         refreshNotebooks()
     }
-    suspend fun saveNotebook(book: Notebook) = lock.withLock { withContext(Dispatchers.IO) { writeNotebook(book) } }
-    suspend fun cleanImportedDayOneText(ids: Set<String>): Int = lock.withLock { withContext(Dispatchers.IO) {
+    suspend fun saveNotebook(book: Notebook) = lockedIo { writeNotebook(book) }
+    suspend fun cleanImportedDayOneText(ids: Set<String>): Int = lockedIo {
         val changed = entries.value.filter { it.id in ids && !it.deleted }.mapNotNull { entry ->
             val body = cleanDayOneText(entry.body); val title = cleanDayOneText(entry.title)
             if (body == entry.body && title == entry.title) null else entry.copy(body = body, title = title, dirty = true)
         }
         if (changed.isNotEmpty()) transactionWrite(changed)
         changed.size
-    } }
-    suspend fun importRecords(books: List<Notebook>, records: List<Entry>): Int = lock.withLock { withContext(Dispatchers.IO) {
+    }
+    suspend fun importRecords(books: List<Notebook>, records: List<Entry>): Int = lockedIo {
         val fresh = records.filter { get(it.id) == null }
         writableDatabase.beginTransaction()
         try {
@@ -81,7 +85,7 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
             writableDatabase.setTransactionSuccessful()
         } finally { writableDatabase.endTransaction(); refreshNotebooks(); refresh() }
         fresh.size
-    } }
+    }
     private fun createPhotoSources(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS photo_replacements (old_name TEXT PRIMARY KEY, new_name TEXT NOT NULL)")
         db.execSQL("CREATE TABLE IF NOT EXISTS photo_sources (photo_name TEXT PRIMARY KEY, source_uri TEXT NOT NULL, latitude REAL, longitude REAL)")
@@ -111,9 +115,11 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
         if (oldVersion < 6) createScanHistory(db)
         if (oldVersion < 7) createScanBatches(db)
     }
-    suspend fun load() = lock.withLock { withContext(Dispatchers.IO) { refreshNotebooks(); refresh() } }
+    suspend fun load() = lockedIo { refreshNotebooks(); refresh() }
+    private fun android.database.Cursor.entry() =
+        Entry.parse(getString(0), getString(2), getInt(3) == 1, getString(4)).copy(dirty = getInt(1) == 1)
     private fun read(): List<Entry> = readableDatabase.rawQuery("SELECT document, dirty, etag, candidate, scan_day FROM entries", null).use { c ->
-        buildList { while (c.moveToNext()) add(Entry.parse(c.getString(0), c.getString(2), c.getInt(3) == 1, c.getString(4)).copy(dirty = c.getInt(1) == 1)) }
+        buildList { while (c.moveToNext()) add(c.entry()) }
     }
     private fun refresh() { updateEntries(read().sortedByDescending { it.createdAt }); refreshScanPending() }
     private fun refreshScanPending() {
@@ -126,38 +132,35 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
         }, SQLiteDatabase.CONFLICT_IGNORE) != -1L
         return inserted
     }
-    internal suspend fun scanHistoryHashes(pendingOnly: Boolean = false): Set<String> = lock.withLock { withContext(Dispatchers.IO) {
+    internal suspend fun scanHistoryHashes(pendingOnly: Boolean = false): Set<String> = lockedIo {
         readableDatabase.rawQuery("SELECT sha256 FROM scan_history" + if (pendingOnly) " WHERE dirty=1" else "", null).use { c ->
             buildSet { while (c.moveToNext()) add(c.getString(0)) }
         }
-    } }
-    internal suspend fun acceptScanHash(hash: String) = lock.withLock { withContext(Dispatchers.IO) {
+    }
+    internal suspend fun acceptScanHash(hash: String) = lockedIo {
         if (rememberHash(hash, false)) photoGeneration++
         writableDatabase.execSQL("UPDATE scan_history SET dirty=0 WHERE sha256=?", arrayOf(hash))
         refreshScanPending()
-    } }
-    internal suspend fun markScanHashUploaded(hash: String) = acceptScanHash(hash)
+    }
     internal suspend fun backfillScanSource(key: String, uri: Uri) {
-        val missing = lock.withLock { withContext(Dispatchers.IO) {
+        val missing = lockedIo {
             !readableDatabase.rawQuery("SELECT 1 FROM scan_source_hashes WHERE source_key=?", arrayOf(key)).use { it.moveToFirst() }
-        } }
+        }
         if (!missing) return
         val hash = originalPhotoDigest(uri)
-        lock.withLock { withContext(Dispatchers.IO) {
-            writableDatabase.beginTransaction()
+        lockedIo {
             var inserted = false
-            try {
+            writableDatabase.transaction {
                 inserted = rememberHash(hash, true)
                 writableDatabase.execSQL("INSERT OR IGNORE INTO scan_source_hashes(source_key,sha256) VALUES(?,?)", arrayOf(key, hash))
-                writableDatabase.setTransactionSuccessful()
-            } finally { writableDatabase.endTransaction() }
+            }
             if (inserted) photoGeneration++
             refreshScanPending()
-        } }
+        }
     }
     fun get(id: String): Entry? = readableDatabase.rawQuery(
         "SELECT document, dirty, etag, candidate, scan_day FROM entries WHERE id = ?", arrayOf(id)
-    ).use { c -> if (c.moveToFirst()) Entry.parse(c.getString(0), c.getString(2), c.getInt(3) == 1, c.getString(4)).copy(dirty = c.getInt(1) == 1) else null }
+    ).use { c -> if (c.moveToFirst()) c.entry() else null }
     private fun persist(entry: Entry) {
         val v = ContentValues().apply {
             put("id", entry.id); put("document", entry.json()); put("dirty", if (entry.dirty) 1 else 0)
@@ -170,11 +173,10 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
         updateEntries((entries.value.filterNot { it.id == entry.id } + entry).sortedByDescending { it.createdAt })
     }
     fun write(entry: Entry) { persist(entry); publish(entry) }
-    suspend fun scanned(key: String): Boolean = lock.withLock { withContext(Dispatchers.IO) {
-        readableDatabase.rawQuery("SELECT 1 FROM scanned_media WHERE source_key=?", arrayOf(key)).use { it.moveToFirst() }
-    } }
+    private fun scannedLocked(key: String) = readableDatabase.rawQuery("SELECT 1 FROM scanned_media WHERE source_key=?", arrayOf(key)).use { it.moveToFirst() }
+    suspend fun scanned(key: String) = lockedIo { scannedLocked(key) }
     private fun recordScanLocked(key: String, timestamp: Long?, photo: String?, hash: String? = null, editingId: () -> String?): Boolean {
-        if (readableDatabase.rawQuery("SELECT 1 FROM scanned_media WHERE source_key=?", arrayOf(key)).use { it.moveToFirst() }) return false
+        if (scannedLocked(key)) return false
         val day = timestamp?.let(::scanDay) ?: "unknown"
         val candidate = if (photo == null) null else {
             val current = entries.value.firstOrNull { it.candidate && !it.deleted && it.scanDay == day && it.id != editingId() }
@@ -183,8 +185,7 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
                 photoLocations = knownPhotoLocation(photo)?.let { current.photoLocations + (photo to it) } ?: current.photoLocations)
         }
         var insertedHash = false
-        writableDatabase.beginTransaction()
-        try {
+        writableDatabase.transaction {
             if (candidate != null) persist(candidate)
             val row = ContentValues().apply { put("source_key", key); put("entry_id", candidate?.id); put("photo_name", photo) }
             writableDatabase.insertOrThrow("scanned_media", null, row)
@@ -192,15 +193,14 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
                 insertedHash = rememberHash(hash, true)
                 writableDatabase.execSQL("INSERT OR REPLACE INTO scan_source_hashes(source_key,sha256) VALUES(?,?)", arrayOf(key, hash))
             }
-            writableDatabase.setTransactionSuccessful()
-        } finally { writableDatabase.endTransaction() }
+        }
         if (insertedHash) photoGeneration++
         refreshScanPending()
         if (candidate != null) publish(candidate)
         return true
     }
-    suspend fun recordScan(key: String, timestamp: Long?, photo: String?, editingId: () -> String?) = lock.withLock {
-        withContext(Dispatchers.IO) { recordScanLocked(key, timestamp, photo, editingId = editingId); Unit }
+    suspend fun recordScan(key: String, timestamp: Long?, photo: String?, editingId: () -> String?) = lockedIo {
+        recordScanLocked(key, timestamp, photo, editingId = editingId); Unit
     }
     private fun cacheFingerprint(photo: PhotoFingerprint) {
         val row = ContentValues().apply {
@@ -243,12 +243,10 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
                 if (photo != snapshot.third[name] || photo.hash !in handled) lock.withLock {
                     if (photoGeneration != expectedGeneration) stale = true
                     var added = false
-                    writableDatabase.beginTransaction()
-                    try {
+                    writableDatabase.transaction {
                         cacheFingerprint(photo)
                         added = rememberHash(photo.hash, true)
-                        writableDatabase.setTransactionSuccessful()
-                    } finally { writableDatabase.endTransaction() }
+                    }
                     if (added) photoGeneration++
                     expectedGeneration = photoGeneration
                     handled.add(photo.hash)
@@ -263,12 +261,12 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
             PhotoScanIndex(if (stale) snapshot.first else photoGeneration, emptyList(), handled)
         }
     }
-    internal suspend fun knownScanBatches(): Set<String> = lock.withLock { withContext(Dispatchers.IO) {
+    internal suspend fun knownScanBatches(): Set<String> = lockedIo {
         readableDatabase.rawQuery("SELECT id FROM scan_batches WHERE dirty=0", null).use { c ->
             buildSet { while (c.moveToNext()) add(c.getString(0)) }
         }
-    } }
-    internal suspend fun pendingScanBatches(): List<ScanHistoryBatch> = lock.withLock { withContext(Dispatchers.IO) {
+    }
+    internal suspend fun pendingScanBatches(): List<ScanHistoryBatch> = lockedIo {
         fun pending() = readableDatabase.rawQuery("SELECT id,document FROM scan_batches WHERE dirty=1 ORDER BY id", null).use { c ->
             buildList { while (c.moveToNext()) add(parseScanBatch(c.getString(0), c.getString(1))) }
         }
@@ -278,24 +276,21 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
             buildList { while (c.moveToNext()) if (c.getString(0) !in assigned) add(c.getString(0)) }
         }
         val batches = fresh.chunked(SCAN_BATCH_SIZE).map(::newScanBatch)
-        writableDatabase.beginTransaction()
-        try {
+        writableDatabase.transaction {
             batches.forEach { batch ->
                 writableDatabase.insertOrThrow("scan_batches", null, ContentValues().apply {
                     put("id", batch.id); put("document", batch.document); put("dirty", 1)
                 })
             }
-            writableDatabase.setTransactionSuccessful()
-        } finally { writableDatabase.endTransaction() }
+        }
         refreshScanPending()
         existing + batches
-    } }
+    }
     internal suspend fun acceptScanBatch(id: String, document: String) {
         val batch = parseScanBatch(id, document)
-        lock.withLock { withContext(Dispatchers.IO) {
+        lockedIo {
             var added = false
-            writableDatabase.beginTransaction()
-            try {
+            writableDatabase.transaction {
                 for (hash in batch.hashes) {
                     if (rememberHash(hash, false)) added = true
                     writableDatabase.execSQL("UPDATE scan_history SET dirty=0 WHERE sha256=?", arrayOf(hash))
@@ -303,11 +298,10 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
                 writableDatabase.insertWithOnConflict("scan_batches", null, ContentValues().apply {
                     put("id", id); put("document", document); put("dirty", 0)
                 }, SQLiteDatabase.CONFLICT_REPLACE).also { check(it != -1L) { "去重批次保存失败" } }
-                writableDatabase.setTransactionSuccessful()
-            } finally { writableDatabase.endTransaction() }
+            }
             if (added) photoGeneration++
             refreshScanPending()
-        } }
+        }
     }
     internal suspend fun importedPhotoFingerprint(name: String): PhotoFingerprint = withContext(Dispatchers.IO) {
         val photo = fingerprint(File(mediaDir, name), null)
@@ -327,60 +321,52 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
         }
     }
     internal suspend fun recordScanContent(key: String, hash: String, index: PhotoScanIndex,
-        timestamp: Long? = null, photo: String? = null, complete: Boolean = false, editingId: () -> String?): ScanContentResult = lock.withLock { withContext(Dispatchers.IO) {
+        timestamp: Long? = null, photo: String? = null, complete: Boolean = false, editingId: () -> String?): ScanContentResult = lockedIo {
         fun result(action: ScanContentAction) = ScanContentResult(action, photoGeneration)
-        if (readableDatabase.rawQuery("SELECT 1 FROM scanned_media WHERE source_key=?", arrayOf(key)).use { it.moveToFirst() }) return@withContext result(ScanContentAction.SKIPPED)
-        if (index.generation != photoGeneration) return@withContext result(ScanContentAction.STALE)
+        if (scannedLocked(key)) return@lockedIo result(ScanContentAction.SKIPPED)
+        if (index.generation != photoGeneration) return@lockedIo result(ScanContentAction.STALE)
         if (index.contains(hash)) {
             val row = ContentValues().apply { put("source_key", key) }
-            writableDatabase.beginTransaction()
-            try {
+            writableDatabase.transaction {
                 writableDatabase.insertOrThrow("scanned_media", null, row)
                 writableDatabase.execSQL("INSERT OR REPLACE INTO scan_source_hashes(source_key,sha256) VALUES(?,?)", arrayOf(key, hash))
-                writableDatabase.setTransactionSuccessful()
-            } finally { writableDatabase.endTransaction() }
-            return@withContext result(ScanContentAction.SKIPPED)
+            }
+            return@lockedIo result(ScanContentAction.SKIPPED)
         }
-        if (!complete) return@withContext result(ScanContentAction.UNKNOWN)
+        if (!complete) return@lockedIo result(ScanContentAction.UNKNOWN)
         recordScanLocked(key, timestamp, photo, hash, editingId)
         result(if (photo == null) ScanContentAction.RECORDED else ScanContentAction.ADDED)
-    } }
-    suspend fun review(id: String, keep: Boolean, selected: List<String>? = null): Pair<Entry, Entry>? = lock.withLock {
-        withContext(Dispatchers.IO) {
-            val before = get(id)?.takeIf { it.candidate && !it.deleted } ?: return@withContext null
-            val next = reviewCandidate(before, keep, selected)
-            write(next)
-            before to next
-        }
+    }
+    suspend fun review(id: String, keep: Boolean, selected: List<String>? = null): Pair<Entry, Entry>? = lockedIo {
+        val before = get(id)?.takeIf { it.candidate && !it.deleted } ?: return@lockedIo null
+        val next = reviewCandidate(before, keep, selected)
+        write(next)
+        before to next
     }
     suspend fun restoreIfUnchanged(before: Entry, after: Entry): Boolean = restoreBatchIfUnchanged(listOf(before to after))
-    suspend fun restoreBatchIfUnchanged(actions: List<Pair<Entry, Entry>>): Boolean = lock.withLock { withContext(Dispatchers.IO) {
-        if (actions.any { get(it.second.id) != it.second }) return@withContext false
+    suspend fun restoreBatchIfUnchanged(actions: List<Pair<Entry, Entry>>): Boolean = lockedIo {
+        if (actions.any { get(it.second.id) != it.second }) return@lockedIo false
         transactionWrite(actions.map { it.first }); true
-    } }
-    suspend fun batch(ids: Set<String>, merge: Boolean, notebookId: String? = null): List<Pair<Entry, Entry>> = lock.withLock { withContext(Dispatchers.IO) {
+    }
+    suspend fun batch(ids: Set<String>, merge: Boolean, notebookId: String? = null): List<Pair<Entry, Entry>> = lockedIo {
         val selected = ids.mapNotNull { get(it)?.takeUnless { entry -> entry.deleted } }
         require(selected.size == ids.size) { "所选日记已变化，请重新选择" }
         val action = journalBatch(selected, merge, targetNotebook = notebookId)
         transactionWrite(action.map { it.second }); action
-    } }
-    suspend fun split(id: String, selected: Set<String>): List<Pair<Entry, Entry>> = lock.withLock { withContext(Dispatchers.IO) {
+    }
+    suspend fun split(id: String, selected: Set<String>): List<Pair<Entry, Entry>> = lockedIo {
         val before = requireNotNull(get(id)) { "日记已变化，请重新打开" }
         val (original, created) = journalSplit(before, selected)
         transactionWrite(listOf(original, created))
         // A tombstone is the undo baseline for the newly created synced record.
         listOf(before to original, created.copy(deleted = true) to created)
-    } }
+    }
     private fun transactionWrite(records: List<Entry>) {
-        writableDatabase.beginTransaction()
-        try {
-            records.forEach(::persist)
-            writableDatabase.setTransactionSuccessful()
-        } finally { writableDatabase.endTransaction() }
+        writableDatabase.transaction { records.forEach(::persist) }
         val replaced = records.associateBy { it.id }
         updateEntries((entries.value.filterNot { it.id in replaced } + records).sortedByDescending { it.createdAt })
     }
-    suspend fun save(entry: Entry) = lock.withLock { withContext(Dispatchers.IO) {
+    suspend fun save(entry: Entry) = lockedIo {
         val resolved = resolvePhotos(entry)
         val latest = get(entry.id)
         val metadata = (latest?.photoLocations.orEmpty() + resolved.photoLocations).mapValues { (name, point) ->
@@ -394,29 +380,20 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
             if (stored != null && point.sameCoordinates(stored) && (automaticSnapshot && stored.nameOrigin != PlaceNameOrigin.LEGACY || unchangedCustomName || point.name.isBlank() && point.address.isBlank())) stored else point
         }
         write(resolved.copy(photoLocations = metadata.filterKeys { it in resolved.photos }, recordedLocation = manual, etag = latest?.etag ?: resolved.etag))
-    } }
+    }
     /** Called under the store lock, before any remote operation. Binding and reset commit together. */
     fun bindSyncTarget(target: String) {
         val current = readableDatabase.rawQuery("SELECT value FROM sync_state WHERE name='target'", null).use { if (it.moveToFirst()) it.getString(0) else null }
         if (current == target) return
-        writableDatabase.beginTransaction()
-        try {
+        writableDatabase.transaction {
             writableDatabase.execSQL("UPDATE entries SET dirty = 1, etag = NULL WHERE candidate = 0")
             writableDatabase.execSQL("UPDATE notebooks SET dirty = 1, etag = NULL")
             writableDatabase.execSQL("UPDATE scan_history SET dirty = 1")
             writableDatabase.execSQL("UPDATE scan_batches SET dirty = 1")
             writableDatabase.execSQL("INSERT OR REPLACE INTO sync_state(name,value) VALUES('target',?)", arrayOf(target))
-            writableDatabase.setTransactionSuccessful()
-        } finally { writableDatabase.endTransaction() }
+        }
         refreshNotebooks(); refresh()
     }
-    suspend fun resetSyncBaseline() = lock.withLock { withContext(Dispatchers.IO) {
-        writableDatabase.execSQL("UPDATE entries SET dirty = 1, etag = NULL")
-        writableDatabase.execSQL("UPDATE notebooks SET dirty = 1, etag = NULL")
-            writableDatabase.execSQL("UPDATE scan_history SET dirty = 1")
-            writableDatabase.execSQL("UPDATE scan_batches SET dirty = 1"); refreshNotebooks()
-        refresh()
-    } }
     suspend fun photoTime(uri: Uri): Long? = withContext(Dispatchers.IO) {
         val exifTime = runCatching {
             appContext.contentResolver.openInputStream(uri).use { stream ->
@@ -462,7 +439,7 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
     fun knownPhotoLocation(name: String): GeoPoint? = readableDatabase.rawQuery(
         "SELECT latitude,longitude FROM photo_sources WHERE photo_name=?", arrayOf(name)
     ).use { c -> if (c.moveToFirst() && !c.isNull(0) && !c.isNull(1)) GeoPoint(c.getDouble(0), c.getDouble(1)) else null }
-    suspend fun originalPhotoSources(names: Set<String>): Map<String, String> = lock.withLock { withContext(Dispatchers.IO) {
+    suspend fun originalPhotoSources(names: Set<String>): Map<String, String> = lockedIo {
         val sources = mutableMapOf<String, String>()
         readableDatabase.rawQuery("SELECT photo_name,source_uri FROM photo_sources", null).use { c ->
             while (c.moveToNext()) if (c.getString(0) in names) sources[c.getString(0)] = c.getString(1)
@@ -472,7 +449,7 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
                 sources[c.getString(0)] = c.getString(1).substringBeforeLast(':').substringBeforeLast(':')
         }
         sources
-    } }
+    }
     fun resolvePhotos(entry: Entry): Entry {
         val aliases = mutableMapOf<String, String>()
         readableDatabase.rawQuery("SELECT old_name,new_name FROM photo_replacements", null).use { c ->
@@ -488,41 +465,39 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
         photos.forEach { knownPhotoLocation(it)?.let { point -> locations.putIfAbsent(it, point) } }
         return entry.copy(photos = photos, photoLocations = locations.filterKeys { it in photos }, mediaOrder = entry.mediaOrder.map(::resolve).filter { it in photos || it in entry.videos }.distinct())
     }
-    suspend fun replacePhotos(replacements: Map<String, String>): Int = lock.withLock { withContext(Dispatchers.IO) {
+    suspend fun replacePhotos(replacements: Map<String, String>): Int = lockedIo {
         val affected = entries.value.filter { !it.deleted && it.photos.any(replacements::containsKey) }
-        writableDatabase.beginTransaction()
-        try {
+        writableDatabase.transaction {
             replacements.forEach { (old, new) ->
                 require(validPhoto(new) && File(mediaDir, new).length() > 0)
                 writableDatabase.insertOrThrow("photo_replacements", null, ContentValues().apply { put("old_name", old); put("new_name", new) })
             }
             affected.forEach { persist(resolvePhotos(it).copy(updatedAt = System.currentTimeMillis(), dirty = !it.candidate)) }
-            writableDatabase.setTransactionSuccessful()
-        } finally { writableDatabase.endTransaction() }
+        }
         refresh()
         affected.size
-    } }
-    suspend fun refreshShopLocation(id: String, original: GeoPoint, fresh: GeoPoint): Boolean = lock.withLock { withContext(Dispatchers.IO) {
+    }
+    suspend fun refreshShopLocation(id: String, original: GeoPoint, fresh: GeoPoint): Boolean = lockedIo {
         require(original.sameCoordinates(fresh)) { "店铺更新不能移动日记坐标" }
-        val latest = get(id)?.takeUnless { it.deleted } ?: return@withContext false
-        if (latest.location != original) return@withContext false
+        val latest = get(id)?.takeUnless { it.deleted } ?: return@lockedIo false
+        if (latest.location != original) return@lockedIo false
         val next = if (latest.recordedLocation != null) {
             val protectName = original.nameOrigin == PlaceNameOrigin.CUSTOM || original.nameOrigin == PlaceNameOrigin.LEGACY && original.name.isNotBlank()
             val updated = if (protectName) fresh.copy(name = original.name, nameOrigin = PlaceNameOrigin.CUSTOM, poiId = original.poiId) else fresh
             latest.copy(recordedLocation = updated)
         } else latest.copy(photoLocations = latest.photoLocations.mapValues { (_, point) -> if (point.sameCoordinates(original)) fresh else point })
-        if (next == latest) return@withContext false
+        if (next == latest) return@lockedIo false
         write(next.copy(updatedAt = System.currentTimeMillis(), dirty = !latest.candidate)); true
-    } }
-    suspend fun nameLocation(id: String, point: GeoPoint, named: GeoPoint) = lock.withLock { withContext(Dispatchers.IO) {
+    }
+    suspend fun nameLocation(id: String, point: GeoPoint, named: GeoPoint) = lockedIo {
         require(point.sameCoordinates(named))
-        val entry = get(id)?.takeUnless { it.deleted } ?: return@withContext
+        val entry = get(id)?.takeUnless { it.deleted } ?: return@lockedIo
         fun resolve(value: GeoPoint): GeoPoint = if (value.sameCoordinates(point) && value.name.isBlank() && value.address.isBlank()) named else value
         val next = entry.copy(recordedLocation = entry.recordedLocation?.let(::resolve),
             photoLocations = entry.photoLocations.mapValues { resolve(it.value) })
         if (next != entry) write(next.copy(updatedAt = System.currentTimeMillis(), dirty = !entry.candidate))
-    } }
-    suspend fun fillLocations(found: Map<String, GeoPoint>): Int = lock.withLock { withContext(Dispatchers.IO) {
+    }
+    suspend fun fillLocations(found: Map<String, GeoPoint>): Int = lockedIo {
         val changes = entries.value.filterNot { it.deleted }.mapNotNull { entry ->
             val additions = found.filter { (name, _) -> name in entry.photos && name !in entry.photoLocations }
             if (additions.isEmpty()) null else entry.copy(photoLocations = entry.photoLocations + additions,
@@ -530,7 +505,7 @@ class JournalStore(context: Context, databaseName: String = "journal.db", photoD
         }
         if (changes.isNotEmpty()) transactionWrite(changes)
         changes.size
-    } }
+    }
     suspend fun photoDigest(uri: Uri): String = withContext(Dispatchers.IO) { sha256(encodePhoto(uri)) }
     internal fun encodePhoto(uri: Uri): ByteArray {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

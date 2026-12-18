@@ -152,6 +152,11 @@ class DavClientTest {
         server.enqueue(MockResponse().setHeader("ETag", "\"v1\"").setBody("x".repeat(2 * 1024 * 1024 + 1)))
         assertThrows(IllegalArgumentException::class.java) { dav.getEntry(id) }
     }
+    @Test fun chunkedDocumentsWithoutContentLengthStillRespectSizeLimit() {
+        server.enqueue(MockResponse().setHeader("ETag", "\"v1\"").setChunkedBody("x".repeat(2 * 1024 * 1024 + 1), 8192))
+        val error = assertThrows(IllegalArgumentException::class.java) { dav.getEntry(id) }
+        assertEquals("云端文件过大", error.message)
+    }
     @Test fun originalFilesLargerThanTwelveMegabytesStreamWithoutAlteration() {
         val source = java.io.File.createTempFile("dailyone-original", ".png")
         val destination = java.io.File.createTempFile("dailyone-download", ".png")

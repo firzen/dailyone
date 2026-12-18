@@ -27,8 +27,9 @@ android {
         applicationId = "com.firzen.dailyone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.9.4"
+        ndk { abiFilters += "arm64-v8a" }
+        versionCode = 19
+        versionName = "0.9.5"
         manifestPlaceholders["googleMapsApiKey"] = googleMapsKey
         buildConfigField("boolean", "GOOGLE_MAPS_CONFIGURED", googleMapsKey.isNotBlank().toString())
         localPlaceKeys.forEach { (name, value) -> buildConfigField("String", name, "\"$value\"") }

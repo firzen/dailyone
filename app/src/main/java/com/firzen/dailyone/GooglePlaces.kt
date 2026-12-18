@@ -1,7 +1,6 @@
 package com.firzen.dailyone
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -59,7 +58,7 @@ class GooglePlaces(private val key: String, private val client: OkHttpClient = d
         .header("X-Goog-FieldMask", "places.id,places.displayName,places.formattedAddress,places.location,places.addressComponents,places.attributions")
         .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build())
     private suspend fun request(request: Request): JSONObject {
-        val response = response(request)
+        val response = client.placeResponse(request, "无法连接 Google，请检查网络后重试")
         return response.use {
             withContext(Dispatchers.IO) {
                 if (!it.isSuccessful) throw IOException(when (it.code) {
@@ -68,31 +67,10 @@ class GooglePlaces(private val key: String, private val client: OkHttpClient = d
                     429 -> "Google 地点服务额度或调用频率受限，请稍后重试"
                     else -> "Google 地点服务暂时不可用，请稍后重试"
                 })
-                val input = it.body ?: throw IOException("Google 返回空内容")
-                if (input.contentLength() > 2 * 1024 * 1024) throw IOException("Google 返回数据过大")
-                val output = java.io.ByteArrayOutputStream()
-                input.byteStream().use { stream ->
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val n = stream.read(buffer); if (n < 0) break
-                        if (output.size() + n > 2 * 1024 * 1024) throw IOException("Google 返回数据过大")
-                        output.write(buffer, 0, n)
-                    }
-                }
-                try { JSONObject(output.toString("UTF-8")) } catch (_: Exception) { throw IOException("Google 返回无效数据") }
+                val text = it.boundedBytes(2L * 1024 * 1024, "Google 返回空内容") { IOException("Google 返回数据过大") }.toString(Charsets.UTF_8)
+                try { JSONObject(text) } catch (_: Exception) { throw IOException("Google 返回无效数据") }
             }
         }
-    }
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private suspend fun response(request: Request): Response = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (continuation.isActive) continuation.resumeWith(Result.failure(IOException("无法连接 Google，请检查网络后重试")))
-            }
-            override fun onResponse(call: Call, response: Response) { continuation.resume(response) { response.close() } }
-        })
     }
     private fun parsePlaces(root: JSONObject, includeAmapRegions: Boolean): List<GeoPoint> {
         val places = root.optJSONArray("places") ?: return emptyList()

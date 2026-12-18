@@ -63,36 +63,31 @@ class DavClient(config: CloudConfig, private val client: OkHttpClient = OkHttpCl
     override fun listNotebooks(): Map<String, String> = listDocuments("notebooks")
     override fun listPhotos(): Set<String> = listDocuments("photos").keys
     override fun listScanHashes() = listDocuments("scan-history").keys
-    override fun getScanHash(hash: String) {
-        require(validScanHash(hash))
-        request("GET", "scan-history/$hash.json").use { r ->
+    override fun listScanBatches() = listDocuments("scan-history-batches").keys
+    private fun readScan(collection: String, id: String, limit: Int): String {
+        require(validScanHash(id))
+        return request("GET", "$collection/$id.json").use { r ->
             if (!r.isSuccessful) fail(r.code)
-            validateScanHistory(String(bounded(r, 4096), Charsets.UTF_8), hash)
+            bounded(r, limit).toString(Charsets.UTF_8)
         }
+    }
+    private fun uploadScan(path: String, document: String) {
+        // Immutable scan records are verified by reading them back, even after a 412.
+        request("PUT", path, document.toByteArray(), mapOf("If-None-Match" to "*", "Content-Type" to "application/json; charset=utf-8")).use { r ->
+            if (!r.isSuccessful && r.code != 412) fail(r.code)
+        }
+    }
+    override fun getScanHash(hash: String) {
+        validateScanHistory(readScan("scan-history", hash, 4096), hash)
     }
     override fun putScanHash(hash: String) {
-        val data = scanHistoryJson(hash).toByteArray(Charsets.UTF_8)
-        // This immutable key has exactly one valid payload, even on servers ignoring conditions.
-        request("PUT", "scan-history/$hash.json", data,
-            mapOf("If-None-Match" to "*", "Content-Type" to "application/json; charset=utf-8")).use { r ->
-            if (!r.isSuccessful && r.code != 412) fail(r.code)
-        }
+        uploadScan("scan-history/$hash.json", scanHistoryJson(hash))
         getScanHash(hash)
     }
-    override fun listScanBatches() = listDocuments("scan-history-batches").keys
-    override fun getScanBatch(id: String): String {
-        require(validScanHash(id))
-        return request("GET", "scan-history-batches/$id.json").use { r ->
-            if (!r.isSuccessful) fail(r.code)
-            String(bounded(r, SCAN_BATCH_LIMIT), Charsets.UTF_8).also { parseScanBatch(id, it) }
-        }
-    }
+    override fun getScanBatch(id: String) = readScan("scan-history-batches", id, SCAN_BATCH_LIMIT).also { parseScanBatch(id, it) }
     override fun putScanBatch(id: String, document: String) {
         parseScanBatch(id, document)
-        request("PUT", "scan-history-batches/$id.json", document.toByteArray(Charsets.UTF_8),
-            mapOf("If-None-Match" to "*", "Content-Type" to "application/json; charset=utf-8")).use { r ->
-            if (!r.isSuccessful && r.code != 412) fail(r.code)
-        }
+        uploadScan("scan-history-batches/$id.json", document)
         getScanBatch(id)
     }
     private fun listDocuments(collection: String): Map<String, String> {
@@ -146,13 +141,13 @@ class DavClient(config: CloudConfig, private val client: OkHttpClient = OkHttpCl
         require(entry.id == id) { "日记编号与文件不一致" }
         entry
     }
-    override fun putEntry(entry: Entry): String? {
-        val condition = entry.etag?.let { mapOf("If-Match" to it) } ?: mapOf("If-None-Match" to "*")
-        return putDocument("entries/${entry.id}.json", entry.json().toByteArray(Charsets.UTF_8), condition)
-    }
-    private fun putDocument(path: String, data: ByteArray, condition: Map<String, String>): String {
+    override fun putEntry(entry: Entry) = putDocument("entries/${entry.id}.json", entry.json(), entry.etag)
+    override fun putNotebook(book: Notebook) = putDocument("notebooks/${book.id}.json", book.json(), book.etag)
+    private fun putDocument(path: String, document: String, baseline: String?): String {
+        val data = document.toByteArray()
+        val condition = baseline?.let { mapOf("If-Match" to it) } ?: mapOf("If-None-Match" to "*")
         val headers = condition + ("Content-Type" to "application/json; charset=utf-8")
-        val tag = if (nutstore && condition.containsKey("If-None-Match")) {
+        val tag = if (nutstore && baseline == null) {
             publishNew(path, data.toRequestBody("application/json; charset=utf-8".toMediaType()), false)
             null
         } else request("PUT", path, data, headers).use { r ->
@@ -197,35 +192,21 @@ class DavClient(config: CloudConfig, private val client: OkHttpClient = OkHttpCl
         require(!tag.isNullOrBlank() && !tag.startsWith("W/")) { "日记本需要强 ETag" }
         Notebook.parse(String(bounded(r, 65536), Charsets.UTF_8), tag).also { require(it.id == id) }
     }
-    override fun putNotebook(book: Notebook): String {
-        val condition = book.etag?.let { mapOf("If-Match" to it) } ?: mapOf("If-None-Match" to "*")
-        return putDocument("notebooks/${book.id}.json", book.json().toByteArray(Charsets.UTF_8), condition)
-    }
-
-    fun putPhoto(name: String, data: ByteArray) {
-        require(validPhoto(name))
-        if (nutstore) {
-            publishNew("photos/$name", data.toRequestBody("image/jpeg".toMediaType()), true)
-            return
-        }
-        request("PUT", "photos/$name", data, mapOf("If-None-Match" to "*", "Content-Type" to "image/jpeg")).use { r ->
-            if (!r.isSuccessful && r.code != 412) fail(r.code)
-        }
-    }
+    fun putPhoto(name: String, data: ByteArray) = uploadPhoto(name, data.toRequestBody("image/jpeg".toMediaType()))
     override fun putPhoto(name: String, file: File) {
-        require(validPhoto(name))
         val mime = when (name.substringAfterLast('.')) {
             "jpg", "jpeg" -> "image/jpeg"; "png" -> "image/png"; "webp" -> "image/webp"
             "mp4", "m4v" -> "video/mp4"; "mov" -> "video/quicktime"; "webm" -> "video/webm"
             "heic", "heif" -> "image/heic"; "gif" -> "image/gif"; "avif" -> "image/avif"
             else -> "application/octet-stream"
         }
-        if (nutstore) {
-            publishNew("photos/$name", file.asRequestBody(mime.toMediaType()), true)
-            return
-        }
+        uploadPhoto(name, file.asRequestBody(mime.toMediaType()))
+    }
+    private fun uploadPhoto(name: String, body: okhttp3.RequestBody) {
+        require(validPhoto(name))
+        if (nutstore) return publishNew("photos/$name", body, true)
         val req = Request.Builder().url(url("photos/$name")).header("Authorization", auth)
-            .header("If-None-Match", "*").put(file.asRequestBody(mime.toMediaType())).build()
+            .header("If-None-Match", "*").put(body).build()
         execute(req).use { if (!it.isSuccessful && it.code != 412) fail(it.code) }
     }
     override fun downloadPhoto(name: String, destination: File) {
@@ -237,23 +218,8 @@ class DavClient(config: CloudConfig, private val client: OkHttpClient = OkHttpCl
             check(body.contentLength() < 0 || destination.length() == body.contentLength()) { "原图下载不完整" }
         }
     }
-    private fun bounded(response: okhttp3.Response, limit: Int): ByteArray {
-        val body = response.body ?: throw IOException("服务器返回了空内容")
-        require(body.contentLength() <= limit) { "云端文件过大" }
-        val output = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(8192)
-        body.byteStream().use { input ->
-            while (true) {
-                val count = input.read(buffer)
-                if (count == -1) break
-                require(output.size() + count <= limit) { "云端文件过大" }
-                output.write(buffer, 0, count)
-            }
-        }
-        val bytes = output.toByteArray()
-        require(bytes.size <= limit) { "云端文件过大" }
-        return bytes
-    }
+    private fun bounded(response: okhttp3.Response, limit: Int) =
+        response.boundedBytes(limit.toLong(), "服务器返回了空内容") { IllegalArgumentException("云端文件过大") }
     private fun fail(code: Int): Nothing = throw IOException(when (code) {
         401, 403 -> "WebDAV 登录失败，请检查账号和权限（$code）"
         301, 302, 307, 308 -> "服务器要求跳转，请填写最终 WebDAV 地址（$code）"

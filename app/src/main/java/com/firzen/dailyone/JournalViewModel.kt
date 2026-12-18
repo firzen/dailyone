@@ -24,15 +24,19 @@ class JournalViewModel(app: Application) : AndroidViewModel(app) {
     var importStatus by mutableStateOf(""); private set
     var importResult by mutableStateOf<String?>(null); private set
     private val dayOne = DayOneImporter(store, java.io.File(app.filesDir, "imports"))
+    private fun launchAction(fallback: String, finish: () -> Unit = {}, action: suspend () -> Unit) {
+        viewModelScope.launch {
+            try { action() }
+            catch (e: Exception) { events.send(e.message ?: fallback) }
+            finally { finish() }
+        }
+    }
     fun previewDayOne(uri: Uri) {
         if (busy || importing || loading || draft != null || scanProgress.running || geoProgress.running || shopProgress.running) return
         busy = true
-        viewModelScope.launch {
-            try {
-                getApplication<Application>().contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                importPlan = dayOne.preview(TreeNode.root(getApplication(), uri))
-            } catch (e: Exception) { events.send(e.message ?: "导入预检失败") }
-            finally { busy = false }
+        launchAction("导入预检失败", finish = { busy = false }) {
+            getApplication<Application>().contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            importPlan = dayOne.preview(TreeNode.root(getApplication(), uri))
         }
     }
     fun dismissImport() { importPlan = null; importResult = null }
@@ -50,26 +54,21 @@ class JournalViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun saveNotebook(name: String, id: String? = null) {
         if (busy || importing) return
-        viewModelScope.launch {
-            try {
-                val previous = notebooks.value.firstOrNull { it.id == id }
-                val book = previous?.copy(name = name.trim(), updatedAt = System.currentTimeMillis(), dirty = true) ?: Notebook(name = name.trim())
-                store.saveNotebook(book); selectedNotebook = book.id
-            } catch (e: Exception) { events.send(e.message ?: "日记本保存失败") }
+        launchAction("日记本保存失败") {
+            val previous = notebooks.value.firstOrNull { it.id == id }
+            val book = previous?.copy(name = name.trim(), updatedAt = System.currentTimeMillis(), dirty = true) ?: Notebook(name = name.trim())
+            store.saveNotebook(book); selectedNotebook = book.id
         }
     }
     fun addVideos(uris: List<Uri>) {
         val original = draft ?: return
         if (importing || uris.isEmpty()) return
         importing = true
-        viewModelScope.launch {
-            try {
-                for (uri in uris) {
-                    val name = importVideo(uri)
-                    draft?.takeIf { it.id == original.id }?.let { change(it.copy(videos = it.videos + name, mediaOrder = it.attachments + name)) }
-                }
-            } catch (e: Exception) { events.send(e.message ?: "视频添加失败") }
-            finally { importing = false }
+        launchAction("视频添加失败", finish = { importing = false }) {
+            for (uri in uris) {
+                val name = importVideo(uri)
+                draft?.takeIf { it.id == original.id }?.let { change(it.copy(videos = it.videos + name, mediaOrder = it.attachments + name)) }
+            }
         }
     }
     private suspend fun importVideo(uri: Uri): String = withContext(Dispatchers.IO) {
@@ -171,13 +170,10 @@ class JournalViewModel(app: Application) : AndroidViewModel(app) {
         if (geoProgress.running || scanProgress.running || shopProgress.running || busy || loading) return
         val worker = GeoBackfill(getApplication(), store)
         geoBackfill = worker; geoProgress = GeoBackfillProgress(running = true)
-        viewModelScope.launch {
-            try {
-                val result = worker.run { geoProgress = it.copy(running = true) }
-                draft = draft?.let(store::resolvePhotos)
-                events.send("原图恢复${if (worker.stop.get()) "已停止" else "完成"}：替换 ${result.replaced} 张，未匹配 ${result.remaining} 张；可用的照片定位已载入")
-            } catch (e: Exception) { events.send(e.message ?: "原图恢复中断，已有结果保留") }
-            finally { geoBackfill = null; geoProgress = geoProgress.copy(running = false) }
+        launchAction("原图恢复中断，已有结果保留", finish = { geoBackfill = null; geoProgress = geoProgress.copy(running = false) }) {
+            val result = worker.run { geoProgress = it.copy(running = true) }
+            draft = draft?.let(store::resolvePhotos)
+            events.send("原图恢复${if (worker.stop.get()) "已停止" else "完成"}：替换 ${result.replaced} 张，未匹配 ${result.remaining} 张；可用的照片定位已载入")
         }
     }
     fun stopGeoBackfill() { geoBackfill?.stop?.set(true) }
@@ -209,21 +205,31 @@ class JournalViewModel(app: Application) : AndroidViewModel(app) {
     private var nearbyPage = 0
     private fun resetNearby() { nearbyPlaces = emptyList(); nearbyPage = 0; moreNearby = false; loadingMoreNearby = false }
     private fun firstNearby(points: List<GeoPoint>) { nearbyPlaces = points; nearbyPage = 1; moreNearby = points.size == 25 }
+    private fun resetSearch() {
+        searchRevision++; searchJob?.cancel(); searchingPlaces = false; placeResults = emptyList()
+    }
+    private fun placeRequest(fallback: String, valid: () -> Boolean = { true }, finish: () -> Unit,
+        request: suspend (current: () -> Boolean) -> Unit): kotlinx.coroutines.Job {
+        val session = placeSession
+        fun current() = session == placeSession && valid()
+        return viewModelScope.launch {
+            try { request(::current) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { if (current()) placeError = e.message ?: fallback }
+            finally { if (current()) finish() }
+        }
+    }
     fun loadMoreNearby() {
         val center = mapAnchor ?: return
         if (!locationPickerOpen || resolvingMap || loadingMoreNearby || !moreNearby || placeResults.isNotEmpty()) return
-        val session = placeSession; val revision = mapRevision; val page = nearbyPage + 1
+        val revision = mapRevision; val page = nearbyPage + 1
         loadingMoreNearby = true; placeError = null
-        mapJob = viewModelScope.launch {
-            try {
-                val points = places.nearby(center, page, placeProvider)
-                if (session == placeSession && revision == mapRevision) {
-                    nearbyPlaces = (nearbyPlaces + points).distinctBy { it.poiId.ifBlank { it.coordinateKey() + it.name } }
-                    nearbyPage = page; moreNearby = points.size == 25
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { if (session == placeSession && revision == mapRevision) placeError = e.message ?: "附近地点加载失败，请重试" }
-            finally { if (session == placeSession && revision == mapRevision) loadingMoreNearby = false }
+        mapJob = placeRequest("附近地点加载失败，请重试", { revision == mapRevision }, finish = { loadingMoreNearby = false }) { current ->
+            val points = places.nearby(center, page, placeProvider)
+            if (current()) {
+                nearbyPlaces = (nearbyPlaces + points).distinctBy { it.poiId.ifBlank { it.coordinateKey() + it.name } }
+                nearbyPage = page; moreNearby = points.size == 25
+            }
         }
     }
     private var mapJob: kotlinx.coroutines.Job? = null
@@ -231,60 +237,51 @@ class JournalViewModel(app: Application) : AndroidViewModel(app) {
     private var mapUserInteracted = false
     fun userFocusMap(point: GeoPoint) { mapUserInteracted = true; focusMap(point) }
     fun focusMap(point: GeoPoint, refreshSelection: Boolean = false) {
-        val session = placeSession; val revision = ++mapRevision
+        val revision = ++mapRevision
         mapJob?.cancel(); resolvingMap = true; resetNearby(); mapPick = null; placeError = null
-        searchRevision++; searchJob?.cancel(); searchingPlaces = false; placeResults = emptyList()
-        mapJob = viewModelScope.launch {
-            try {
-                val provider = if (providerWasChosen) placeProvider else places.defaultProvider(point)
-                if (session != placeSession || revision != mapRevision) return@launch
-                placeProvider = provider
-                val lookupAvailable = if (provider == PlaceProvider.AMAP) amapKey.isNotBlank() else googleKey.isNotBlank()
-                val mapAvailable = if (provider == PlaceProvider.AMAP) amapAndroidKey.isNotBlank() else BuildConfig.GOOGLE_MAPS_CONFIGURED
-                if (!lookupAvailable || !mapAvailable) {
-                    mapCenter = point; mapAnchor = point
-                    return@launch
-                }
-                val mapped = places.mapCoordinate(point, provider)
-                if (session != placeSession || revision != mapRevision) return@launch
-                mapCenter = mapped; mapAnchor = mapped
-                if (!cityWasEdited) searchCity = point.city
-                if (refreshSelection) {
-                    val named = try { places.reverse(mapped, provider) }
-                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (_: Exception) { null }
-                    if (session != placeSession || revision != mapRevision) return@launch
-                    mapPick = named ?: mapped.copy(name = "地图选点", poiId = "", source = if (provider == PlaceProvider.GOOGLE) "Google" else "AMap")
-                }
-                val nearby = places.nearby(mapped, provider = provider)
-                if (session == placeSession && revision == mapRevision) firstNearby(nearby)
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { if (session == placeSession && revision == mapRevision) placeError = e.message ?: "地图位置加载失败" }
-            finally { if (session == placeSession && revision == mapRevision) resolvingMap = false }
+        resetSearch()
+        mapJob = placeRequest("地图位置加载失败", { revision == mapRevision }, finish = { resolvingMap = false }) { current ->
+            val provider = if (providerWasChosen) placeProvider else places.defaultProvider(point)
+            if (!current()) return@placeRequest
+            placeProvider = provider
+            val lookupAvailable = if (provider == PlaceProvider.AMAP) amapKey.isNotBlank() else googleKey.isNotBlank()
+            val mapAvailable = if (provider == PlaceProvider.AMAP) amapAndroidKey.isNotBlank() else BuildConfig.GOOGLE_MAPS_CONFIGURED
+            if (!lookupAvailable || !mapAvailable) {
+                mapCenter = point; mapAnchor = point
+                return@placeRequest
+            }
+            val mapped = places.mapCoordinate(point, provider)
+            if (!current()) return@placeRequest
+            mapCenter = mapped; mapAnchor = mapped
+            if (!cityWasEdited) searchCity = point.city
+            if (refreshSelection) {
+                val named = try { places.reverse(mapped, provider) }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { null }
+                if (!current()) return@placeRequest
+                mapPick = named ?: mapped.copy(name = "地图选点", poiId = "", source = if (provider == PlaceProvider.GOOGLE) "Google" else "AMap")
+            }
+            val nearby = places.nearby(mapped, provider = provider)
+            if (current()) firstNearby(nearby)
         }
     }
     fun prepareCurrentMap() {
-        mapUserInteracted = false; mapPick = null; placeResults = emptyList()
-        searchRevision++; searchJob?.cancel(); searchingPlaces = false
+        mapUserInteracted = false; mapPick = null; resetSearch()
         currentPlace?.let { focusMap(it) }
     }
     fun pickMapCenter(point: GeoPoint) {
-        mapUserInteracted = true; mapAnchor = point; resetNearby(); placeResults = emptyList(); searchRevision++; searchJob?.cancel(); searchingPlaces = false
-        val session = placeSession; val revision = ++mapRevision
+        mapUserInteracted = true; mapAnchor = point; resetNearby(); resetSearch()
+        val revision = ++mapRevision
         mapJob?.cancel(); mapPick = null; resolvingMap = true; placeError = null
-        mapJob = viewModelScope.launch {
-            try {
-                val provider = placeProvider
-                val named = places.reverse(point, provider) ?: error("未找到该位置的地址")
-                val mapped = places.mapCoordinate(named, provider)
-                if (session != placeSession || revision != mapRevision) return@launch
-                mapPick = named; mapAnchor = mapped
-                if (mapped.coordinateSystem != point.coordinateSystem) mapCenter = mapped
-                val nearby = places.nearby(mapped, provider = provider)
-                if (session == placeSession && revision == mapRevision) { mapPick = named; mapAnchor = mapped; firstNearby(nearby); if (!cityWasEdited) searchCity = named.city }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { if (session == placeSession && revision == mapRevision) placeError = e.message ?: "选点地址解析失败" }
-            finally { if (session == placeSession && revision == mapRevision) resolvingMap = false }
+        mapJob = placeRequest("选点地址解析失败", { revision == mapRevision }, finish = { resolvingMap = false }) { current ->
+            val provider = placeProvider
+            val named = places.reverse(point, provider) ?: error("未找到该位置的地址")
+            val mapped = places.mapCoordinate(named, provider)
+            if (!current()) return@placeRequest
+            mapPick = named; mapAnchor = mapped
+            if (mapped.coordinateSystem != point.coordinateSystem) mapCenter = mapped
+            val nearby = places.nearby(mapped, provider = provider)
+            if (current()) { mapPick = named; mapAnchor = mapped; firstNearby(nearby); if (!cityWasEdited) searchCity = named.city }
         }
     }
     var shopProgress by mutableStateOf(ShopRefreshProgress()); private set
@@ -294,17 +291,14 @@ class JournalViewModel(app: Application) : AndroidViewModel(app) {
         if (!validAmapKey(amapKey)) { events.trySend("地点服务暂不可用，请稍后重试"); return }
         val worker = JournalShopRefresh(store, places::refreshShop)
         shopRefresh = worker; shopProgress = ShopRefreshProgress(running = true)
-        viewModelScope.launch {
-            try {
-                val result = worker.run { shopProgress = it.copy(running = true) }
-                draft = draft?.let { current ->
-                    val stored = store.get(current.id)
-                    current.copy(photoLocations = (current.photoLocations + stored?.photoLocations.orEmpty()).filterKeys { it in current.photos },
-                        recordedLocation = stored?.recordedLocation?.takeIf { updated -> current.recordedLocation?.let { live -> updated.sameCoordinates(live) && (live.nameOrigin != PlaceNameOrigin.CUSTOM || live.name == updated.name) } == true } ?: current.recordedLocation)
-                }
-                events.send("店铺更新${if (worker.stop.get()) "已停止" else "完成"}：更新 ${result.updated} 篇，找到店铺 ${result.withShop} 篇，跳过 ${result.missing} 篇，失败 ${result.failed} 篇")
-            } catch (e: Exception) { events.send(e.message ?: "店铺更新中断，已完成结果保留") }
-            finally { shopRefresh = null; shopProgress = shopProgress.copy(running = false) }
+        launchAction("店铺更新中断，已完成结果保留", finish = { shopRefresh = null; shopProgress = shopProgress.copy(running = false) }) {
+            val result = worker.run { shopProgress = it.copy(running = true) }
+            draft = draft?.let { current ->
+                val stored = store.get(current.id)
+                current.copy(photoLocations = (current.photoLocations + stored?.photoLocations.orEmpty()).filterKeys { it in current.photos },
+                    recordedLocation = stored?.recordedLocation?.takeIf { updated -> current.recordedLocation?.let { live -> updated.sameCoordinates(live) && (live.nameOrigin != PlaceNameOrigin.CUSTOM || live.name == updated.name) } == true } ?: current.recordedLocation)
+            }
+            events.send("店铺更新${if (worker.stop.get()) "已停止" else "完成"}：更新 ${result.updated} 篇，找到店铺 ${result.withShop} 篇，跳过 ${result.missing} 篇，失败 ${result.failed} 篇")
         }
     }
     fun stopShopRefresh() { shopRefresh?.stop?.set(true) }
@@ -318,7 +312,7 @@ class JournalViewModel(app: Application) : AndroidViewModel(app) {
         val point = mapAnchor ?: mapCenter ?: mapPick ?: draft?.location ?: currentPlace
         placeProvider = value; providerWasChosen = true; mapUserInteracted = true; mapGeneration++
         mapRevision++; mapJob?.cancel(); currentPlaceJob?.cancel(); locating = false
-        searchRevision++; searchJob?.cancel(); searchingPlaces = false; placeResults = emptyList(); placeError = null
+        resetSearch(); placeError = null
         mapCenter = null; mapAnchor = null; mapPick = null; resetNearby(); resolvingMap = false
         if (point != null) focusMap(point, refreshSelection = true)
     }
@@ -351,45 +345,35 @@ class JournalViewModel(app: Application) : AndroidViewModel(app) {
     fun locationPermissionDenied() { placeError = "未允许定位，仍可搜索并选择地点" }
     fun recordCurrentLocation() {
         if (!locationPickerOpen || locating) return
-        val session = placeSession
         locating = true; placeError = null
-        currentPlaceJob = viewModelScope.launch {
-            try {
-                val point = currentLocation(getApplication())
-                    ?: error("暂未获取到当前位置，仍可搜索地点或稍后重试")
-                if (session != placeSession) return@launch
-                currentPlace = point
-                val named = try {
-                    val provider = if (providerWasChosen) placeProvider else places.defaultProvider(point)
-                    if ((if (provider == PlaceProvider.AMAP) amapKey else googleKey).isBlank()) null else places.reverse(point, provider)
-                } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
-                if (session == placeSession) {
-                    currentPlace = named ?: point
-                    if (!cityWasEdited && !mapUserInteracted) searchCity = currentPlace?.city.orEmpty()
-                    if (!mapUserInteracted) focusMap(currentPlace ?: point)
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { if (session == placeSession) placeError = e.message ?: "获取当前位置失败" }
-            finally { if (session == placeSession) locating = false }
+        currentPlaceJob = placeRequest("获取当前位置失败", finish = { locating = false }) { current ->
+            val point = currentLocation(getApplication())
+                ?: error("暂未获取到当前位置，仍可搜索地点或稍后重试")
+            if (!current()) return@placeRequest
+            currentPlace = point
+            val named = try {
+                val provider = if (providerWasChosen) placeProvider else places.defaultProvider(point)
+                if ((if (provider == PlaceProvider.AMAP) amapKey else googleKey).isBlank()) null else places.reverse(point, provider)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
+            if (current()) {
+                currentPlace = named ?: point
+                if (!cityWasEdited && !mapUserInteracted) searchCity = currentPlace?.city.orEmpty()
+                if (!mapUserInteracted) focusMap(currentPlace ?: point)
+            }
         }
     }
     fun searchPlaces(query: String) {
         val revision = ++searchRevision
         searchJob?.cancel()
         if (query.isBlank()) { searchingPlaces = false; placeResults = emptyList(); placeError = "请输入地点名称或地址"; return }
-        val session = placeSession
         searchingPlaces = true; placeError = null; placeResults = emptyList()
-        searchJob = viewModelScope.launch {
-            try {
-                if (resolvingMap) mapJob?.join()
-                val results = places.search(query, mapAnchor ?: currentPlace ?: draft?.location, placeProvider, searchCity)
-                if (session == placeSession && revision == searchRevision) {
-                    placeResults = results
-                    if (results.isEmpty()) placeError = "未找到该地点，请尝试完整名称、其他城市或详细地址"
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { if (session == placeSession && revision == searchRevision) placeError = e.message ?: "地点搜索失败，请重试" }
-            finally { if (session == placeSession && revision == searchRevision) searchingPlaces = false }
+        searchJob = placeRequest("地点搜索失败，请重试", { revision == searchRevision }, finish = { searchingPlaces = false }) { current ->
+            if (resolvingMap) mapJob?.join()
+            val results = places.search(query, mapAnchor ?: currentPlace ?: draft?.location, placeProvider, searchCity)
+            if (current()) {
+                placeResults = results
+                if (results.isEmpty()) placeError = "未找到该地点，请尝试完整名称、其他城市或详细地址"
+            }
         }
     }
     fun selectPlace(point: GeoPoint) {
@@ -418,12 +402,9 @@ class JournalViewModel(app: Application) : AndroidViewModel(app) {
         if (scanProgress.running || geoProgress.running || shopProgress.running || loading || busy) return
         val scan = PhotoScanner(getApplication(), store)
         scanner = scan; scanProgress = ScanProgress(running = true)
-        viewModelScope.launch {
-            try {
-                val result = scan.run({ editingId.get() }) { state -> scanProgress = state.copy(running = true, stopping = scan.stop.get()) }
-                events.send("扫描${if (scan.stop.get()) "已停止" else "完成"}：识别 ${result.matched} 张人物照片，失败 ${result.failed} 张，候选已保留")
-            } catch (e: Exception) { events.send(e.message ?: "扫描中断，已有候选已保留") }
-            finally { scanner = null; scanProgress = scanProgress.copy(running = false, stopping = false) }
+        launchAction("扫描中断，已有候选已保留", finish = { scanner = null; scanProgress = scanProgress.copy(running = false, stopping = false) }) {
+            val result = scan.run({ editingId.get() }) { state -> scanProgress = state.copy(running = true, stopping = scan.stop.get()) }
+            events.send("扫描${if (scan.stop.get()) "已停止" else "完成"}：识别 ${result.matched} 张人物照片，失败 ${result.failed} 张，候选已保留")
         }
     }
     fun stopScan() {
@@ -432,48 +413,41 @@ class JournalViewModel(app: Application) : AndroidViewModel(app) {
         active.stop.set(true); scanProgress = scanProgress.copy(stopping = true)
     }
     fun review(id: String, keep: Boolean, selected: List<String>? = null) {
-        viewModelScope.launch {
-            try {
-                val result = store.review(id, keep, selected) ?: return@launch
-                if (draft?.id == id) draft = result.second.takeUnless { it.deleted }
-                editingId.set(draft?.id)
-                val token = UUID.randomUUID().toString()
-                if (undoActions.size >= 32) undoActions.remove(undoActions.keys.first()); undoActions[token] = listOf(result)
-                events.withUndo(if (keep) "已保留为正式日记" else "候选已删除，相册原图未删除", token)
-            } catch (e: Exception) { events.send(e.message ?: "操作失败") }
+        launchAction("操作失败") {
+            val result = store.review(id, keep, selected) ?: return@launchAction
+            if (draft?.id == id) draft = result.second.takeUnless { it.deleted }
+            editingId.set(draft?.id)
+            val token = registerUndo(listOf(result))
+            events.withUndo(if (keep) "已保留为正式日记" else "候选已删除，相册原图未删除", token)
         }
     }
     fun batch(ids: Set<String>, merge: Boolean, notebookId: String? = null, done: () -> Unit) {
         if (busy || loading) return
         busy = true
-        viewModelScope.launch {
-            try {
-                val action = store.batch(ids, merge, notebookId)
-                val token = UUID.randomUUID().toString()
-                if (undoActions.size >= 32) undoActions.remove(undoActions.keys.first())
-                undoActions[token] = action
-                done()
-                events.withUndo(if (merge) "已合并 ${action.size} 篇日记" else "已删除 ${action.size} 篇日记，相册原图保留", token)
-            } catch (e: Exception) { events.send(e.message ?: "批量操作失败") }
-            finally { busy = false }
+        launchAction("批量操作失败", finish = { busy = false }) {
+            val action = store.batch(ids, merge, notebookId)
+            val token = registerUndo(action)
+            done()
+            events.withUndo(if (merge) "已合并 ${action.size} 篇日记" else "已删除 ${action.size} 篇日记，相册原图保留", token)
         }
     }
     fun split(selected: Set<String>) {
         val original = draft ?: return
         if (!saved || importing || busy || original.candidate) return
         importing = true
-        viewModelScope.launch {
-            try {
-                val action = store.split(original.id, selected)
-                val created = action.last().second
-                editingId.set(created.id); draft = created
-                val token = UUID.randomUUID().toString()
-                if (undoActions.size >= 32) undoActions.remove(undoActions.keys.first())
-                undoActions[token] = action
-                events.withUndo("已拆分为新日记", token)
-            } catch (e: Exception) { events.send(e.message ?: "拆分失败") }
-            finally { importing = false }
+        launchAction("拆分失败", finish = { importing = false }) {
+            val action = store.split(original.id, selected)
+            val created = action.last().second
+            editingId.set(created.id); draft = created
+            val token = registerUndo(action)
+            events.withUndo("已拆分为新日记", token)
         }
+    }
+    private fun registerUndo(actions: List<Pair<Entry, Entry>>): String {
+        val token = UUID.randomUUID().toString()
+        if (undoActions.size >= 32) undoActions.remove(undoActions.keys.first())
+        undoActions[token] = actions
+        return token
     }
     fun undo(token: String) {
         if (!saved || importing) { events.trySend("正在保存，请稍后撤销"); return }
